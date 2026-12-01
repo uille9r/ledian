@@ -66,6 +66,7 @@ python -m ledian --collect-once --db data/probe.sqlite3
 | `POST /api/events/{id}/share` | 生成该事件的站内分享链接 |
 | `POST /api/searches` | 传 `q` 发起榜外即时查询，返回查询 ID |
 | `GET /api/searches/{id}` | 取查询进度与结果，`sources[].status` 为 ok／empty／blocked／timeout／error／unsupported |
+| `POST /api/find`、`GET /api/find/{id}` | 与 `/api/searches` 同构的别名（前端规范 API-7 约定名），限流、鉴权、越权 403 完全一致 |
 | `POST /api/searches/{id}/share` | 生成查询结果的站内分享链接 |
 | `GET /api/shares/{token}` | 打开分享（需登录），返回 `kind=search` 或 `kind=event` |
 | `POST /api/reset-password` | 传 `username`、`token`、`password`，用管理员发放的一次性口令重置密码 |

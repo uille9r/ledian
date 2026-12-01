@@ -214,6 +214,29 @@ class SearchTests(Base):
         self.assertEqual(shared["search"]["id"], started["id"])
         self.assertEqual(self.call("GET", "/api/shares/not-a-real-token", cookie=other)[0], 404)
 
+    def test_find_alias_carries_the_search_contract(self):
+        user, _ = self.member("Alice")
+        other, _ = self.member("Bob")
+        provider = FakeProvider("zhihu", [Hit("即梦 视频保持角色", "https://zhihu.com/find")])
+        with patch.dict("ledian.__main__.PROVIDERS", {"zhihu": provider}, clear=True):
+            status, started, _ = self.call("POST", "/api/find", {"q": "即梦 视频"}, user)
+            self.assertEqual(status, 201, started)
+            self.assertEqual(started["sources"], ["zhihu"])
+            for _ in range(50):
+                status, result, _ = self.call("GET", f"/api/find/{started['id']}", cookie=user)
+                self.assertEqual(status, 200, result)
+                if result["status"] != "running":
+                    break
+                time.sleep(0.1)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["id"], started["id"])
+        self.assertEqual(result["query"], "即梦 视频")
+        self.assertEqual(result["items"][0]["url"], "https://zhihu.com/find")
+        self.assertNotIn("member_id", result)
+        self.assertEqual(self.call("GET", f"/api/find/{started['id']}", cookie=other)[0], 403)
+        self.assertEqual(self.call("GET", "/api/find/" + "0" * 32, cookie=user)[0], 404)
+        self.assertEqual(self.call("POST", "/api/find", {"q": "x"}, user)[0], 400)
+
     def test_one_failed_source_does_not_block_the_rest(self):
         user, _ = self.member("Alice")
         providers = [FakeProvider("zhihu", [Hit("有结果的事件标题", "https://zhihu.com/ok")]),
