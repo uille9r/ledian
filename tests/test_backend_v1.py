@@ -269,6 +269,45 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(report["events"], 0)
         self.assertEqual(self.store.tracking_state()[0]["status"], "ended")
 
+    def test_merge_carries_tracking_and_keeps_the_later_deadline(self):
+        member = self.store.register("Alice", "a-long-password", self.now)
+        self.store.ingest(WEIBO, [Entry("Claude 7 发布新模型", "https://weibo.com/t1")], self.now)
+        self.store.ingest(ZHIHU, [Entry("Gemini 9 推出新功能", "https://zhihu.com/t2")], self.now)
+        cards = {card["title"]: card["id"] for card in
+                 self.store.events(member["id"], self.now, "recent", "all", [], None,
+                                   None, None, None, 20, 0)["items"]}
+        target, other = cards["Claude 7 发布新模型"], cards["Gemini 9 推出新功能"]
+
+        # 先给目标卡开追踪，再给被并方开一个更晚到期的追踪
+        self.store.push(target, member["id"], self.now)
+        self.store.push(other, member["id"], self.now + 100)
+        self.assertEqual(len(self.store.tracking_state()), 2)
+
+        self.store.merge(target, other, member["id"], self.now + 200)
+
+        state = self.store.tracking_state()
+        self.assertEqual([row["event_id"] for row in state], [target])
+        self.assertEqual(state[0]["deadline"], self.now + 100 + TRACK_SECONDS)
+        self.assertEqual(state[0]["status"], "active")
+
+    def test_merge_keeps_tracking_when_target_was_never_pushed(self):
+        member = self.store.register("Alice", "a-long-password", self.now)
+        self.store.ingest(WEIBO, [Entry("Claude 7 发布新模型", "https://weibo.com/u1")], self.now)
+        self.store.ingest(ZHIHU, [Entry("Gemini 9 推出新功能", "https://zhihu.com/u2")], self.now)
+        cards = {card["title"]: card["id"] for card in
+                 self.store.events(member["id"], self.now, "recent", "all", [], None,
+                                   None, None, None, 20, 0)["items"]}
+        target, other = cards["Claude 7 发布新模型"], cards["Gemini 9 推出新功能"]
+
+        self.store.push(other, member["id"], self.now)
+        deadline = self.store.tracking_state()[0]["deadline"]
+
+        self.store.merge(target, other, member["id"], self.now + 10)
+
+        state = self.store.tracking_state()
+        self.assertEqual([row["event_id"] for row in state], [target])
+        self.assertEqual(state[0]["deadline"], deadline)
+
     def test_restart_resumes_or_ends_by_deadline(self):
         member = self.store.register("Alice", "a-long-password", self.now)
         for idx, offset in enumerate((0, -TRACK_SECONDS)):
@@ -302,6 +341,21 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(assister.paused())
         self.assertIsNone(assister.classify("标题", "摘要", "https://example.com"))
         self.assertFalse(assister.resume()["paused"])
+
+
+class AuthLimitTests(Base):
+    def test_successful_auth_clears_the_ip_counter(self):
+        self.member("Alice")  # 注册成功一次、登录成功一次
+        with self.store.db() as db:
+            keys = {row["key"] for row in db.execute("SELECT key FROM auth_limits")}
+        self.assertNotIn("login:127.0.0.1", keys)
+        self.assertNotIn("register:127.0.0.1", keys)
+
+        # 计数被清掉后，失败尝试只会按账号累计，不会一上来就 429
+        for _ in range(3):
+            status, _, _ = self.call("POST", "/api/login",
+                                     {"username": "ghost", "password": "wrong-password"})
+            self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":

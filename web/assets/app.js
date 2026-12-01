@@ -275,7 +275,7 @@ async function handlePush(card, button) {
     card.tracking_status = updated.tracking_status;
     button.dataset.pushed = "1";
     button.textContent = `已推 · ${updated.push_count} 人`;
-    const tag = button.closest(".card").querySelector(".card-state .tag");
+    const tag = button.closest(".card").querySelector(".card-head .tag");
     if (tag) {
       tag.className = "tag tag-saved";
       tag.textContent = STATUS_TEXT.saved;

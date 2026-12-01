@@ -37,6 +37,22 @@ class SourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             weibo_snapshot_entries({"boards": [board]}, now)
 
+    def test_protocol_errors_stay_inside_the_failed_source(self):
+        from http.client import BadStatusLine
+
+        store = storage(self)
+        store.configure_sources([WEIBO, ZHIHU])
+
+        def reader(source):
+            if source == ZHIHU:
+                raise BadStatusLine("坏响应行")
+            return [Entry("真实热榜", "https://weibo.com/protocol")]
+
+        report = collect(store, [WEIBO, ZHIHU], reader)
+        self.assertEqual(report[WEIBO.id], {"count": 1})
+        self.assertEqual(report[ZHIHU.id]["error"], "坏响应行")
+        self.assertEqual({row["id"]: row["error"] for row in store.source_status()}[ZHIHU.id], "坏响应行")
+
     def test_parsers_and_independent_failure(self):
         payload = {"code": 200, "data": [
             {"title": "<em>Claude</em> 新功能", "url": "https://weibo.com/a?utm_source=search&id=7"},
