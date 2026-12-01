@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ledian · 热点选题库</title>
+<link rel="stylesheet" href="/assets/base.css">
+</head>
+<body data-page="app" data-scope="recent">
+<header class="topbar">
+  <span class="brand">ledian</span>
+  <nav class="tabs" aria-label="分类">
+    <a class="tab" href="/" data-filter="category" data-value="all" aria-current="page">全部</a>
+    <a class="tab" href="/?category=product" data-filter="category" data-value="product">关注产品</a>
+    <a class="tab" href="/?category=industry" data-filter="category" data-value="industry">AI 行业</a>
+  </nav>
+  <div class="topbar-right">
+    <a class="tab" href="/library">选题库</a>
+    <a class="tab" href="/find">帮我找</a>
+    <span class="sources-strip" id="sources"></span>
+    <button class="icon-btn" id="bell" type="button" aria-label="站内提醒">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 10a6 6 0 1112 0c0 4 1.6 5.4 1.6 5.4H4.4S6 14 6 10z"></path><path d="M10 19a2.4 2.4 0 004 0"></path></svg>
+      <span class="badge" id="badge" hidden>0</span>
+    </button>
+    <span class="who" id="who"></span>
+    <button class="ghost-btn" id="logout" type="button">退出</button>
+  </div>
+</header>
+
+<main class="shell">
+  <form class="filters" id="filters" role="search">
+    <div class="search">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#7a8a99" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M16.5 16.5L21 21"></path></svg>
+      <input id="q" type="search" placeholder="搜索产品、功能、事件…" autocomplete="off">
+    </div>
+    <button class="chip" type="button" data-filter="days" data-value="7">近 7 天</button>
+    <button class="chip" type="button" data-filter="days" data-value="30">近 30 天</button>
+    <select class="chip" id="platform" aria-label="平台">
+      <option value="">全部平台</option>
+    </select>
+  </form>
+
+  <div class="result-line"><span id="result-line"></span><span>每 10 分钟采集一次</span></div>
+  <section class="cards" id="cards" aria-live="polite"></section>
+</main>
+
+<div class="drawer-mask" id="drawer-mask" data-open="0"></div>
+<aside class="drawer" id="drawer" data-open="0" aria-label="站内提醒">
+  <div class="drawer-head">
+    <span class="drawer-title">提醒</span>
+    <button class="icon-btn" id="drawer-close" type="button" aria-label="关闭">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+    </button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>
