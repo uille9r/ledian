@@ -373,7 +373,7 @@ class Store:
             None if pushed_at is None else "active" if now < card["tracking_until"] else "ended"
         )
         card["sources"] = [dict(row) for row in db.execute(
-            """SELECT x.source_id, s.name, s.official, x.title, x.url, x.published,
+            """SELECT x.source_id, s.name, s.official, x.title, x.description, x.url, x.published,
                x.first_seen, x.last_seen, x.rank FROM entries x JOIN sources s ON s.id = x.source_id
                WHERE x.event_id = ? ORDER BY x.first_seen DESC, x.id DESC""", (event_id,),
         )]

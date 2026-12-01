@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,25 @@ LOG = logging.getLogger("ledian")
 MAX_BODY = 24_000
 INTERVAL = 600
 COOKIE = "ledian_session"
+
+WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
+ROUTES = {"/": "index.html", "/login": "login.html", "/library": "library.html", "/find": "find.html"}
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".png": "image/png",
+}
+SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
+
+
+@dataclass
+class StaticFile:
+    body: bytes
+    mime: str
+
 
 
 def configured_sources(hot_api, extra_file, weibo_snapshot=WEIBO_SNAPSHOT):
@@ -158,7 +178,28 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def static(self, path):
+        name = ROUTES.get(path, path.lstrip("/"))
+        if not SAFE_NAME.fullmatch(name) or ".." in name:
+            raise Rejected(404, "找不到页面")
+        root = WEB_ROOT.resolve()
+        target = (root / name).resolve()
+        if root != target and root not in target.parents:
+            raise Rejected(404, "找不到页面")
+        if not target.is_file():
+            raise Rejected(404, "找不到页面")
+        return StaticFile(target.read_bytes(), MIME.get(target.suffix.lower(), "application/octet-stream"))
+
     def respond(self, status, result, cookie):
+        if isinstance(result, StaticFile):
+            self.send_response(status)
+            self.send_header("Content-Type", result.mime)
+            self.send_header("Content-Length", str(len(result.body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(result.body)
+            return
         raw = json.dumps(result, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -209,6 +250,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         now = int(time.time())
         store = self.server.store
+        if method == "GET" and not path.startswith("/api/"):
+            return self.static(path), 200, None
         if method == "GET" and path in {"/", "/api/health"}:
             return {"ok": True, "service": "ledian"}, 200, None
         if method == "POST" and path in {"/api/register", "/api/login"}:
