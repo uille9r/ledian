@@ -512,7 +512,7 @@
 | `web/login.html` | LG-11 / LG-12 | 左图右框；几何图案为内联 SVG；登录/注册同面板切换标签 |
 | `web/index.html` | FE-01 / FE-02 / LG-04 / LG-13 | 三视图（全部 / 关注产品 / AI 行业）、近 7/30 天、平台筛选、URL 可还原 |
 | `web/library.html` | T06 / T09 | `scope=saved`，追踪中 / 已结束筛选 |
-| `web/find.html` | T07 | 五源占位格已就位；查询能力等后端 `/api/find` |
+| `web/find.html` | T07 | 五源占位格已就位；后端 `/api/find` 已就绪，页面尚未接入真实查询 |
 | `web/assets/base.css` | LG-03 ~ LG-17 | 四档玻璃、卡片四件套、深色胶囊按钮、响应式五档、`data-glass="lite"` 降级 |
 | `web/assets/app.js` | FE-04 ~ FE-28 | 推三态、展开详情、通知长轮询与抽屉、toast、401 回跳、相对时间 |
 | `ledian/__main__.py` | — | 新增静态托管：`/`、`/login`、`/library`、`/find` + `/assets/*`，含目录穿越防护 |
@@ -526,7 +526,7 @@
 | API-4 撤销关联 | 无入口；`merge` 已可用但无法撤销，T05 验收会卡住 |
 | API-5 入围原因 | 直接渲染 `qualification` 原文字段 |
 | API-6 `total` 计数 | 仅显示「已显示 N 条」，无总数 |
-| API-7 榜外即时查询 `/api/find` | `find.html` 显示占位与说明，不发假请求 |
+| API-7 榜外即时查询 `/api/find` | **后端已就绪**（`POST /api/find`、`GET /api/find/{id}`，与 `/api/searches` 同构）；`find.html` 仍未接，当前显示占位与说明 |
 
 ### 已知偏差
 

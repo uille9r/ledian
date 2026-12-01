@@ -328,17 +328,16 @@ class Handler(BaseHTTPRequestHandler):
                     card = store.unmerge(event_id, merge_id, member_id, now)
                 self.server.wake()
                 return card, 200, None
-        if method == "POST" and path == "/api/searches":
+        if method == "POST" and path in {"/api/searches", "/api/find"}:
             return self.start_search(member_id, now), 201, None
+        find_match = re.fullmatch(r"/api/find/([0-9a-f]{32})", path)
+        if find_match and method == "GET":
+            return self.own_search(store, find_match[1], member_id, now), 200, None
         search_match = re.fullmatch(r"/api/searches/([0-9a-f]{32})(/share)?", path)
         if search_match:
             search_id = search_match[1]
             if method == "GET" and not search_match[2]:
-                payload = store.search(search_id, now)
-                if payload["member_id"] != member_id:
-                    raise Rejected(403, "只能查看自己发起的查询")
-                payload.pop("member_id")
-                return payload, 200, None
+                return self.own_search(store, search_id, member_id, now), 200, None
             if method == "POST" and search_match[2]:
                 self.body()
                 payload = store.search(search_id, now)
@@ -362,6 +361,14 @@ class Handler(BaseHTTPRequestHandler):
             store.mark_read(member_id, int(notice_match[1]), now)
             return {"ok": True}, 200, None
         raise Rejected(404, "找不到此接口")
+
+    def own_search(self, store, search_id, member_id, now):
+        """Read one search for its owner; /api/searches/{id} and /api/find/{id} share this."""
+        payload = store.search(search_id, now)
+        if payload["member_id"] != member_id:
+            raise Rejected(403, "只能查看自己发起的查询")
+        payload.pop("member_id")
+        return payload
 
     def start_search(self, member_id, now):
         data = self.body()
