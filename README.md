@@ -87,11 +87,13 @@ python -m ledian --collect-once --db data/probe.sqlite3
 
 ```cmd
 scripts\start.cmd                  :: 设置邀请码后启动（先跑迁移）
+scripts\worker.cmd                 :: 只跑采集与追踪，不开端口（可选，计划任务用）
 scripts\check.cmd                  :: 数据库完整性、表结构、追踪任务
 scripts\backup.cmd                 :: 备份到 data\backups
 scripts\restore.cmd <备份文件>      :: 恢复，恢复前自动保留当前库
 python -m ledian --migrate         :: 只跑迁移
 python -m ledian --promote <账号>   :: 把已有成员提升为管理员
+python -m ledian --worker --rounds 1  :: 跑一轮采集+追踪后退出
 ```
 
 - 首位注册的成员自动成为管理员；也可用 `LEDIAN_ADMIN_USERNAME` 或 `--promote` 指定。
