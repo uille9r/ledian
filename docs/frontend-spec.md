@@ -453,6 +453,9 @@
 | API-4 | 事件关联撤销 `POST /api/events/{id}/unmerge` | FE-13 无法实现，T05 验收「撤销后重新独立可查」过不了 |
 | API-5 | 事件卡返回入围原因字段 | FE-09 靠猜文案会失真 |
 | API-6 | `/api/events` 返回 `total` 计数 | 分页与「共 N 条」需要 |
+| API-7 | 榜外即时查询 `POST /api/searches`、`GET /api/searches/{id}` | 「帮我找」只能占位 |
+
+> 2026-12-01 更新：API-1 ~ API-7 均已在 task-002 后端实现，本节保留为历史缺口记录。管理员新增 `/admin` 页，撤销关联进事件卡详情，「帮我找」改为真实查询。
 
 ---
 
@@ -518,15 +521,17 @@
 | `ledian/__main__.py` | — | 新增静态托管：`/`、`/login`、`/library`、`/find` + `/assets/*`，含目录穿越防护 |
 | `ledian/store.py` | — | 卡片补返回来源 `description` 字段（前端摘要必需） |
 
-### 未实现（等后端）
+### 已实现（task-003 收口）
 
-| 缺口 | 前端现状 |
+| 原缺口 | 现状 |
 |---|---|
-| API-1 ~ API-3 管理员接口 | 无界面，按 A5 走命令行 |
-| API-4 撤销关联 | 无入口；`merge` 已可用但无法撤销，T05 验收会卡住 |
-| API-5 入围原因 | 直接渲染 `qualification` 原文字段 |
-| API-6 `total` 计数 | 仅显示「已显示 N 条」，无总数 |
-| API-7 榜外即时查询 `/api/find` | `find.html` 显示占位与说明，不发假请求 |
+| API-1 ~ API-3 管理员接口 | `/admin` 页：轮换邀请码（只显示一次）、停用/启用、发放重置口令、审计列表 |
+| API-4 撤销关联 | 事件卡详情「已关联」列表逐条「撤销」，撤销后列表刷新、条目独立可查 |
+| API-5 入围原因 | 渲染 `qualification_reason` 中文文案，缺字段时回落 `qualification` |
+| API-6 `total` 计数 | 列表结果行显示「共 N 条 / 已显示 M 条」 |
+| API-7 榜外即时查询 | `/find` 真实调用 `/api/searches`，分来源显示 ok/empty/blocked/timeout/error/unsupported，可复制结果分享链接 |
+| 站内分享 | 新增 `/s/{token}` 分享页，可看查询结果或事件卡并独立「推」 |
+| 密码重置 | 登录页「用重置口令设置密码」三级模式（登录/注册/设置新密码） |
 
 ### 已知偏差
 
