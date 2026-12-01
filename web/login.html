@@ -56,6 +56,13 @@
           <p class="field-error" id="username-error"></p>
         </div>
 
+        <div class="field" id="reset-field" hidden>
+          <div class="field-pill">
+            <label class="field-label" for="reset-token">一次性重置口令</label>
+            <input id="reset-token" name="reset-token" placeholder=" " autocomplete="one-time-code">
+          </div>
+        </div>
+
         <div class="field">
           <div class="field-pill">
             <label class="field-label" for="password">密码</label>
@@ -82,7 +89,7 @@
             </span>
             <span>记住我</span>
           </label>
-          <span>忘记密码？联系管理员</span>
+          <a href="#" id="to-reset">用重置口令设置密码</a>
         </div>
 
         <button class="primary" id="submit" type="submit">登录</button>

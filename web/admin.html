@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理 · ledian</title>
+<link rel="stylesheet" href="/assets/base.css">
+</head>
+<body data-page="admin">
+<header class="topbar">
+  <span class="brand">ledian</span>
+  <nav class="tabs" aria-label="主导航">
+    <a class="tab" href="/">全部</a>
+    <a class="tab" href="/library">选题库</a>
+    <a class="tab" href="/find">帮我找</a>
+    <a class="tab" data-admin-link href="/admin" aria-current="page" hidden>管理</a>
+  </nav>
+  <div class="topbar-right">
+    <span class="sources-strip" id="sources"></span>
+    <button class="icon-btn" id="bell" type="button" aria-label="站内提醒">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 10a6 6 0 1112 0c0 4 1.6 5.4 1.6 5.4H4.4S6 14 6 10z"></path><path d="M10 19a2.4 2.4 0 004 0"></path></svg>
+      <span class="badge" id="badge" hidden>0</span>
+    </button>
+    <span class="who" id="who"></span>
+    <button class="ghost-btn" id="logout" type="button">退出</button>
+  </div>
+</header>
+
+<main class="shell" id="admin-body">
+  <section class="panel-block">
+    <div class="panel-block-head">
+      <h2 class="block-title">团队邀请码</h2>
+      <button class="ghost-btn" id="rotate-invite" type="button">轮换邀请码</button>
+    </div>
+    <p class="hint">轮换后旧邀请码立即失效；新邀请码只显示这一次，请当场发给团队。</p>
+    <p class="invite-line" id="invite-result" hidden></p>
+  </section>
+
+  <section class="panel-block">
+    <div class="panel-block-head">
+      <h2 class="block-title">成员</h2>
+    </div>
+    <div class="admin-list" id="admin-users"></div>
+  </section>
+
+  <section class="panel-block">
+    <div class="panel-block-head">
+      <h2 class="block-title">操作记录</h2>
+    </div>
+    <ul class="audit-list" id="admin-audit"></ul>
+  </section>
+</main>
+
+<div class="drawer-mask" id="drawer-mask" data-open="0"></div>
+<aside class="drawer" id="drawer" data-open="0" aria-label="站内提醒">
+  <div class="drawer-head">
+    <span class="drawer-title">提醒</span>
+    <button class="icon-btn" id="drawer-close" type="button" aria-label="关闭">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+    </button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>
