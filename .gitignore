@@ -4,3 +4,4 @@ ledian.local.json
 .worktrees/
 .handoff/
 .workbuddy/
+.test-data/
