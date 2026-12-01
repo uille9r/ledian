@@ -6,6 +6,11 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 const STATUS_TEXT = { candidate: "候选池", qualified: "新入围", saved: "已入库" };
 
+// 提醒轮询：请求成功按 800ms 续拉；失败则指数退避，最多 30s 一次，
+// 避免服务重启或断网时以约 1 QPS 一直锤同一个接口。
+const RETRY_MIN = 800;
+const RETRY_MAX = 30000;
+
 function el(tag, cls, text) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -426,7 +431,7 @@ async function loadSources() {
 
 /* ---------- 通知 ---------- */
 
-const notices = { cursor: 0, unread: 0, timer: null, open: false };
+const notices = { cursor: 0, unread: 0, timer: null, open: false, backoff: RETRY_MIN };
 
 function setUnread(n) {
   notices.unread = n;
@@ -484,6 +489,7 @@ async function openDrawer(open) {
 
 async function pollNotices() {
   if (document.hidden) return;
+  let failed = false;
   try {
     const data = await api(`/api/notifications?after=${notices.cursor}&unread=1&wait=20`);
     const items = data.items || [];
@@ -496,10 +502,14 @@ async function pollNotices() {
       }
     }
     setUnread(data.unread_count || 0);
+    notices.backoff = RETRY_MIN;
   } catch (err) {
     if (err instanceof Unauthorized) return gotoLogin();
+    failed = true;
   }
-  notices.timer = setTimeout(pollNotices, 800);
+  const wait = failed ? notices.backoff : RETRY_MIN;
+  if (failed) notices.backoff = Math.min(notices.backoff * 2, RETRY_MAX);
+  notices.timer = setTimeout(pollNotices, wait);
 }
 
 function bindLogout() {
