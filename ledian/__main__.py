@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import searches as search_runner
+from .jobs import run_forever
 from .model import Assister
 from .searchers import PROVIDERS
 from .sources import WEIBO_SNAPSHOT, Source, canonical_url, collect, default_sources, timestamp
@@ -464,10 +465,20 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--collect-once", action="store_true")
     mode.add_argument("--no-collect", action="store_true")
+    mode.add_argument("--worker", action="store_true",
+                      help="不启动 HTTP，只按间隔跑采集与追踪（计划任务用）")
+    parser.add_argument("--interval", type=int, default=int(os.getenv("LEDIAN_INTERVAL", INTERVAL)),
+                        help="--worker 的轮次间隔（秒）")
+    parser.add_argument("--rounds", type=int, default=None,
+                        help="--worker 只跑固定轮次后退出，缺省一直跑")
     args = parser.parse_args()
     logging.basicConfig(format="%(levelname)s %(message)s", level=logging.INFO)
+    if args.rounds is not None and not args.worker:
+        parser.error("--rounds 只与 --worker 搭配使用")
+    if args.interval < 0:
+        parser.error("--interval 不能为负")
     invite = os.getenv("LEDIAN_INVITE_CODE", "")
-    if not args.collect_once and not 8 <= len(invite) <= 128:
+    if not args.collect_once and not args.worker and not 8 <= len(invite) <= 128:
         parser.error("请先设置 8–128 字符的 LEDIAN_INVITE_CODE")
     try:
         sources = configured_sources(args.hot_api, args.sources_file, args.weibo_snapshot)
@@ -484,6 +495,17 @@ def main():
         results = collect(store, sources)
         print(json.dumps(results, ensure_ascii=False, indent=2))
         return int(any("error" in result for result in results.values()))
+    if args.worker:
+        if args.rounds is not None and args.rounds < 1:
+            parser.error("--rounds 至少为 1")
+        LOG.info("ledian worker：每 %s 秒一轮，rounds=%s", args.interval,
+                 "∞" if args.rounds is None else args.rounds)
+        stop = threading.Event()
+        try:
+            run_forever(store, sources, interval=args.interval, rounds=args.rounds, stop=stop)
+        except KeyboardInterrupt:
+            stop.set()
+        return 0
     assister = Assister(store, os.getenv("LEDIAN_MODEL_URL", ""), os.getenv("LEDIAN_MODEL", ""),
                         os.getenv("LEDIAN_MODEL_KEY", ""))
     store.resume_trackings(int(time.time()))
