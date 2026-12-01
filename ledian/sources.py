@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from html import unescape
+from http.client import HTTPException
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
@@ -201,7 +202,7 @@ def collect(store, sources, reader=fetch, changed=None):
                 results[source.id] = {"count": len(entries)}
                 if changed:
                     changed()
-            except (OSError, ValueError, ElementTree.ParseError) as exc:
+            except (OSError, ValueError, ElementTree.ParseError, HTTPException) as exc:
                 error = str(exc)[:220]
                 store.source_failed(source, now, error)
                 results[source.id] = {"error": error}

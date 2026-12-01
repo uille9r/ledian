@@ -274,7 +274,10 @@ class Handler(BaseHTTPRequestHandler):
                 store.allow_auth(f"register:{address}", now, 12)
                 if not store.invite_matches(data.get("invite"), self.server.invite):
                     raise Rejected(403, "团队邀请码错误")
-                return store.register(username, password, now), 201, None
+                member = store.register(username, password, now)
+                # 成功即清掉这台机器的计数，否则合法注册也会耗尽配额
+                store.reset_auth(f"register:{address}")
+                return member, 201, None
             store.allow_auth(f"login:{address}", now, 40)
             account_key = None
             if isinstance(username, str):
@@ -283,6 +286,7 @@ class Handler(BaseHTTPRequestHandler):
             member, token = store.login(username, password, now)
             if account_key:
                 store.reset_auth(account_key)
+            store.reset_auth(f"login:{address}")
             return member, 200, token
         token = self.session()
         member = store.member_for(token, now) if token else None

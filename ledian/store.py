@@ -615,6 +615,26 @@ class Store:
                 (min(target["first_seen"], other["first_seen"]), max(target["last_seen"], other["last_seen"]),
                  first(target["pushed_at"], other["pushed_at"]), first_qualified, reason, target_id),
             )
+            # 被并方若在 48 小时追踪中，追踪要跟着并过去，否则合并会把追踪丢掉
+            other_tracking = db.execute(
+                "SELECT started_at, deadline, last_run, status, runs FROM trackings WHERE event_id = ?",
+                (other_id,),
+            ).fetchone()
+            if other_tracking:
+                if db.execute("SELECT 1 FROM trackings WHERE event_id = ?", (target_id,)).fetchone():
+                    db.execute(
+                        """UPDATE trackings SET deadline = MAX(deadline, ?),
+                               status = CASE WHEN ? = 'active' THEN 'active' ELSE status END
+                           WHERE event_id = ?""",
+                        (other_tracking["deadline"], other_tracking["status"], target_id),
+                    )
+                else:
+                    db.execute(
+                        """INSERT INTO trackings(event_id, started_at, deadline, last_run, status, runs)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (target_id, other_tracking["started_at"], other_tracking["deadline"],
+                         other_tracking["last_run"], other_tracking["status"], other_tracking["runs"]),
+                    )
             db.execute("DELETE FROM trackings WHERE event_id = ?", (other_id,))
             db.execute("DELETE FROM events WHERE id = ?", (other_id,))
             self._categorize(db, target_id, self._watch(db))
