@@ -118,6 +118,8 @@ button {
   align-items: center;
   gap: 8px;
   padding: 0 20px;
+  overflow-x: auto;
+  scrollbar-width: none;
   background: rgba(255, 255, 255, 0.68);
   backdrop-filter: blur(20px) saturate(115%);
   -webkit-backdrop-filter: blur(20px) saturate(115%);
@@ -130,12 +132,14 @@ button {
   font-weight: 500;
   letter-spacing: 0.02em;
   margin-right: 6px;
+  white-space: nowrap;
 }
 
 .tabs {
   display: flex;
   align-items: center;
   gap: 2px;
+  flex: none;
 }
 
 .tab {
@@ -144,6 +148,7 @@ button {
   color: var(--ink-2);
   font-size: 13px;
   border: 1px solid transparent;
+  white-space: nowrap;
 }
 
 .tab:hover {
