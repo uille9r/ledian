@@ -37,5 +37,25 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM recommendations").fetchone()[0], 1)
         conn.close()
 
+    def test_collection_isolates_source_failures(self):
+        from ledian.sources import SourceResult, StaticAdapter
+        from ledian.jobs import collect_once
+
+        class Broken:
+            platform = "坏来源"
+            def trending(self): raise RuntimeError("timeout")
+            def search(self, query): return []
+
+        registry = {
+            "微博": StaticAdapter("微博", [SourceResult("微博", "测试热点", "https://example.test/hot", self.app.now())]),
+            "坏来源": Broken(),
+        }
+        result = collect_once(registry)
+        self.assertEqual(result["微博"]["status"], "success")
+        self.assertEqual(result["坏来源"]["status"], "failure")
+        conn = self.app.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM sources WHERE url=?", ("https://example.test/hot",)).fetchone()[0], 1)
+        conn.close()
+
 
 if __name__ == "__main__": unittest.main()

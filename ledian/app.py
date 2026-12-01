@@ -14,6 +14,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -406,6 +407,9 @@ me();load();
 def main() -> None:
     init_db()
     if os.environ.get("LEDIAN_SEED", "1") == "1": seed_demo()
+    if os.environ.get("LEDIAN_WORKER", "0") == "1":
+        from .jobs import run_forever
+        threading.Thread(target=run_forever, name="ledian-collector", daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), App)
     print(f"ledian running at http://127.0.0.1:{PORT}")
     server.serve_forever()
