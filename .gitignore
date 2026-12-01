@@ -1,4 +1,6 @@
 __pycache__/
-*.pyc
 data/
-tests/.test-data/
+ledian.local.json
+.worktrees/
+.handoff/
+.workbuddy/
