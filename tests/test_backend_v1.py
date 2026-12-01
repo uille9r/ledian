@@ -70,6 +70,17 @@ class Base(unittest.TestCase):
         finally:
             conn.close()
 
+    def wait_search(self, search_id, cookie, timeout=25):
+        deadline = time.time() + timeout
+        result = {}
+        while time.time() < deadline:
+            status, result, _ = self.call("GET", f"/api/searches/{search_id}", cookie=cookie)
+            self.assertEqual(status, 200)
+            if result["status"] != "running":
+                return result
+            time.sleep(0.05)
+        self.fail(f"查询 {search_id} 在 {timeout}s 内没有结束：{result}")
+
     def member(self, name, invite="test-invite"):
         secret = {"username": name, "password": "a-long-password"}
         status, registered, _ = self.call("POST", "/api/register", dict(secret, invite=invite))
@@ -192,12 +203,7 @@ class SearchTests(Base):
         with patch.dict("ledian.__main__.PROVIDERS", {"zhihu": provider}, clear=True):
             status, started, _ = self.call("POST", "/api/searches", {"q": "即梦 视频"}, user)
             self.assertEqual(status, 201)
-            for _ in range(50):
-                status, result, _ = self.call("GET", f"/api/searches/{started['id']}", cookie=user)
-                self.assertEqual(status, 200)
-                if result["status"] != "running":
-                    break
-                time.sleep(0.1)
+            result = self.wait_search(started["id"], user)
         self.assertEqual(result["status"], "done")
         self.assertEqual(result["sources"][0]["status"], "ok")
         by_url = {item["url"]: item for item in result["items"]}
@@ -220,11 +226,7 @@ class SearchTests(Base):
                      FakeProvider("weibo", error=SearchError("blocked", "HTTP 403"))]
         with patch.dict("ledian.__main__.PROVIDERS", {p.id: p for p in providers}, clear=True):
             _, started, _ = self.call("POST", "/api/searches", {"q": "即梦"}, user)
-            for _ in range(50):
-                _, result, _ = self.call("GET", f"/api/searches/{started['id']}", cookie=user)
-                if result["status"] != "running":
-                    break
-                time.sleep(0.1)
+            result = self.wait_search(started["id"], user)
         statuses = {row["source_id"]: row["status"] for row in result["sources"]}
         self.assertEqual(statuses["zhihu"], "ok")
         self.assertEqual(statuses["weibo"], "blocked")
@@ -284,6 +286,28 @@ class TrackingTests(unittest.TestCase):
         state = reopened.resume_trackings(self.now + TRACK_SECONDS + 10)
         self.assertEqual(state["active"], 0)
         self.assertEqual({row["status"] for row in reopened.tracking_state()}, {"ended"})
+
+
+class StaticPageTests(Base):
+    def raw(self, path):
+        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response.status, response.getheader("Content-Type", ""), response.read()
+        finally:
+            conn.close()
+
+    def test_new_pages_and_share_path_are_served(self):
+        for path in ("/admin", "/share", "/find"):
+            status, mime, body = self.raw(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("text/html", mime)
+            self.assertIn(b"ledian", body)
+        status, mime, _ = self.raw("/s/abcdefghijklmnop")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", mime)
+        self.assertEqual(self.raw("/s/../../etc/passwd")[0], 404)
 
 
 class ModelTests(unittest.TestCase):
