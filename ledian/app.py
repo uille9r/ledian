@@ -13,10 +13,14 @@ import os
 import secrets
 import sqlite3
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+from .sources import default_registry
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("LEDIAN_DATA_DIR", ROOT / "data"))
@@ -96,6 +100,16 @@ CREATE TABLE IF NOT EXISTS notifications (
   read_at INTEGER,
   created_at INTEGER NOT NULL,
   UNIQUE(event_id, user_id, kind)
+);
+CREATE TABLE IF NOT EXISTS searches (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, query TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running', created_at INTEGER NOT NULL, completed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS search_results (
+  search_id TEXT NOT NULL, source_id INTEGER NOT NULL, PRIMARY KEY(search_id, source_id)
+);
+CREATE TABLE IF NOT EXISTS shares (
+  token TEXT PRIMARY KEY, search_id TEXT NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL
 );
 """
 
@@ -194,6 +208,10 @@ class App(BaseHTTPRequestHandler):
             user = self.require_user()
             if user: self.list_notifications(user["id"])
             return
+        if path.path.startswith("/api/find/"):
+            self.get_search(path.path.rsplit("/", 1)[-1]); return
+        if path.path.startswith("/api/shares/"):
+            self.get_share(path.path.rsplit("/", 1)[-1]); return
         self.send_json({"error": "未找到"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
@@ -206,6 +224,8 @@ class App(BaseHTTPRequestHandler):
             "/api/recommend": self.recommend,
             "/api/notifications/read": self.read_notifications,
             "/api/sources": self.create_source,
+            "/api/find": self.find,
+            "/api/shares": self.create_share,
         }
         handler = handlers.get(path)
         if handler:
@@ -289,6 +309,57 @@ class App(BaseHTTPRequestHandler):
         conn = db()
         cur = conn.execute("INSERT OR IGNORE INTO sources(platform,title,url,captured_at,rank,summary,status) VALUES(?,?,?,?,?,?,?)", (data.get("platform", ""), data.get("title", ""), data.get("url", ""), data.get("captured_at", now()), data.get("rank"), data.get("summary", ""), data.get("status", "success")))
         conn.commit(); conn.close(); self.send_json({"id": cur.lastrowid}, 201)
+
+    def find(self) -> None:
+        user = self.require_user()
+        if not user: return
+        query = self.read_json().get("query", "").strip()
+        if not query:
+            self.send_json({"error": "查询内容不能为空"}, 400); return
+        search_id = uuid.uuid4().hex
+        conn = db(); conn.execute("INSERT INTO searches(id,user_id,query,created_at) VALUES(?,?,?,?)", (search_id, user["id"], query, now())); conn.commit(); conn.close()
+        results, failures = [], []
+        registry = default_registry()
+        with ThreadPoolExecutor(max_workers=len(registry)) as pool:
+            futures = {pool.submit(adapter.search, query): platform for platform, adapter in registry.items()}
+            for future in as_completed(futures):
+                platform = futures[future]
+                try: results.extend(future.result())
+                except Exception as exc: failures.append({"platform": platform, "error": str(exc)})
+        conn = db()
+        for result in results:
+            source = conn.execute("SELECT id FROM sources WHERE platform=? AND url=?", (result.platform, result.url)).fetchone()
+            source_id = source["id"] if source else conn.execute("INSERT INTO sources(platform,title,url,captured_at,rank,summary,status) VALUES(?,?,?,?,?,?,?)", (result.platform, result.title, result.url, result.captured_at, result.rank, result.summary, result.status)).lastrowid
+            conn.execute("INSERT OR IGNORE INTO search_results(search_id,source_id) VALUES(?,?)", (search_id, source_id))
+        status = "partial" if failures else "complete"
+        conn.execute("UPDATE searches SET status=?,completed_at=? WHERE id=?", (status, now(), search_id)); conn.commit(); conn.close()
+        self.send_json({"id": search_id, "status": status, "results": [result.__dict__ for result in results], "failures": failures}, 201)
+
+    def get_search(self, search_id: str) -> None:
+        user = self.require_user()
+        if not user: return
+        conn = db(); search = conn.execute("SELECT * FROM searches WHERE id=? AND user_id=?", (search_id, user["id"])).fetchone()
+        if not search:
+            conn.close(); self.send_json({"error": "查询不存在"}, 404); return
+        rows = conn.execute("SELECT s.* FROM sources s JOIN search_results r ON r.source_id=s.id WHERE r.search_id=? ORDER BY s.captured_at DESC", (search_id,)).fetchall(); conn.close()
+        self.send_json({"search": dict(search), "results": [dict(row) for row in rows]})
+
+    def create_share(self) -> None:
+        user = self.require_user()
+        if not user: return
+        search_id = self.read_json().get("search_id", "")
+        conn = db()
+        if not conn.execute("SELECT 1 FROM searches WHERE id=? AND user_id=?", (search_id, user["id"])).fetchone():
+            conn.close(); self.send_json({"error": "查询不存在"}, 404); return
+        token = secrets.token_urlsafe(18); conn.execute("INSERT INTO shares(token,search_id,user_id,created_at) VALUES(?,?,?,?)", (token, search_id, user["id"], now())); conn.commit(); conn.close()
+        self.send_json({"token": token, "url": f"/api/shares/{token}"}, 201)
+
+    def get_share(self, token: str) -> None:
+        user = self.require_user()
+        if not user: return
+        conn = db(); rows = conn.execute("SELECT s.* FROM sources s JOIN search_results r ON r.source_id=s.id JOIN shares h ON h.search_id=r.search_id WHERE h.token=?", (token,)).fetchall(); conn.close()
+        if not rows: self.send_json({"error": "分享不存在"}, 404); return
+        self.send_json({"token": token, "results": [dict(row) for row in rows]})
 
     def recommend(self) -> None:
         user = self.require_user()
