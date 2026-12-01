@@ -30,7 +30,10 @@ INTERVAL = 600
 COOKIE = "ledian_session"
 
 WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
-ROUTES = {"/": "index.html", "/login": "login.html", "/library": "library.html", "/find": "find.html"}
+ROUTES = {
+    "/": "index.html", "/login": "login.html", "/library": "library.html",
+    "/find": "find.html", "/admin": "admin.html", "/share": "share.html",
+}
 MIME = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -174,18 +177,21 @@ class Handler(BaseHTTPRequestHandler):
             result, code, cookie = self.route(method)
         except Rejected as exc:
             result, code, cookie = {"error": str(exc)}, exc.status, None
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
         except (sqlite3.Error, OSError):
             LOG.exception("请求处理失败")
             result, code, cookie = {"error": "服务器暂时无法处理请求"}, 500, None
         try:
             self.respond(code, result, cookie)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def static(self, path):
-        name = ROUTES.get(path, path.lstrip("/"))
+        if re.fullmatch(r"/s/[\w-]{16,64}", path):
+            name = "share.html"
+        else:
+            name = ROUTES.get(path, path.lstrip("/"))
         if not SAFE_NAME.fullmatch(name) or ".." in name:
             raise Rejected(404, "找不到页面")
         root = WEB_ROOT.resolve()
