@@ -30,7 +30,7 @@ python -m ledian --host 0.0.0.0 --port 3000
 - 事件卡左下角「推」首次点击即入库并启动 48 小时追踪；展开可看入围原因与全部来源。
 - 站内提醒走 `/api/notifications?wait=20` 长轮询，未读数显示在顶栏铃铛上。
 - 视觉规范见 `docs/frontend-spec.md`；玻璃在低性能设备上自动降为无模糊版本（`data-glass="lite"`）。
-- 「帮我找」目前只做了界面占位，等后端提供榜外查询接口（规范中的 API-7）。
+- 「帮我找」调用 `POST /api/searches` 并行查询各平台榜外内容，每个来源的结果与失败原因独立返回，可生成站内分享链接。
 
 ## 数据源
 
@@ -62,6 +62,20 @@ python -m ledian --collect-once --db data/probe.sqlite3
 | `GET /api/events/{id}` | 查看事件、来源链接、推荐人数及追踪状态 |
 | `POST /api/events/{id}/push` | 推荐事件并在首次推荐时启动追踪 |
 | `POST /api/events/{id}/merge` | 传另一条事件的 `event_id`，将其关联到当前卡 |
+| `POST /api/events/{id}/unmerge` | 传 `merge_id`（事件卡的 `merged_from[].merge_id`），撤销关联并恢复独立事件 |
+| `POST /api/events/{id}/share` | 生成该事件的站内分享链接 |
+| `POST /api/searches` | 传 `q` 发起榜外即时查询，返回查询 ID |
+| `GET /api/searches/{id}` | 取查询进度与结果，`sources[].status` 为 ok／empty／blocked／timeout／error／unsupported |
+| `POST /api/searches/{id}/share` | 生成查询结果的站内分享链接 |
+| `GET /api/shares/{token}` | 打开分享（需登录），返回 `kind=search` 或 `kind=event` |
+| `POST /api/reset-password` | 传 `username`、`token`、`password`，用管理员发放的一次性口令重置密码 |
+| `GET /api/admin/users` | 成员列表（含角色、启用状态） |
+| `POST /api/admin/invite` | 轮换团队邀请码，返回新邀请码（仅此一次） |
+| `POST /api/admin/users/{id}/disable`、`/enable` | 停用或恢复成员，停用会立即失效其会话 |
+| `POST /api/admin/users/{id}/reset-token` | 发放一次性重置口令（30 分钟有效） |
+| `GET /api/admin/audit` | 管理员操作审计日志 |
+| `GET /api/admin/tracking` | 查看 48 小时追踪任务状态 |
+| `GET /api/admin/model`、`POST /api/admin/model/retry` | 查看模型辅助状态、额度恢复后解除暂停 |
 | `GET /api/notifications` | 获取当前成员的通知，可设 `after` 为上一条通知 ID、`unread=1` 只取未读、`wait=20` 等待新通知 |
 | `POST /api/notifications/{id}/read` | 标记当前成员的通知为已读 |
 
@@ -69,10 +83,36 @@ python -m ledian --collect-once --db data/probe.sqlite3
 
 自动归并使用相同原文链接、相同规范化标题，或含相同模型版本和事件动作的相近标题。重复标题和共同原文不会单独构成两个独立信号。连续两轮升温的初版阈值为每轮至少上升 3 名。48 小时追踪在常规采集结果中优先关联同一事件的条目，覆盖程度取决于各来源进入榜单或订阅的内容。
 
+## 部署与运维
+
+```cmd
+scripts\start.cmd                  :: 设置邀请码后启动（先跑迁移）
+scripts\check.cmd                  :: 数据库完整性、表结构、追踪任务
+scripts\backup.cmd                 :: 备份到 data\backups
+scripts\restore.cmd <备份文件>      :: 恢复，恢复前自动保留当前库
+python -m ledian --migrate         :: 只跑迁移
+python -m ledian --promote <账号>   :: 把已有成员提升为管理员
+```
+
+- 首位注册的成员自动成为管理员；也可用 `LEDIAN_ADMIN_USERNAME` 或 `--promote` 指定。
+- 邀请码首次由 `LEDIAN_INVITE_CODE` 注入，管理员轮换后以数据库中的哈希为准，重启不回退到环境变量。
+- 数据库版本记录在 `PRAGMA user_version`，迁移在单事务内执行，失败不会留下半套结构。
+- 部署细节（DHCP 保留、防火墙、开机自启、备份演练）见 `docs/deployment.md`。
+
+## 榜外搜索的来源限制
+
+`ledian/searchers.py` 为微博、知乎、抖音、今日头条、澎湃新闻和腾讯新闻各提供一个适配器，可用 `python -m ledian.searchers "查询词"` 实测并打印每个来源的状态。2026-12-01 在本机实测：知乎返回 403、抖音与微博为访客页、头条与腾讯新闻接口不可用、澎湃超时。多数平台需要登录态或反爬签名，服务电脑直连时拿不到结果。
+
+因此：
+
+- 各来源可配置 Cookie：`LEDIAN_COOKIE_WEIBO`、`LEDIAN_COOKIE_ZHIHU`、`LEDIAN_COOKIE_DOUYIN`、`LEDIAN_COOKIE_TOUTIAO`。
+- 未配置或被拦时，接口按来源返回 `blocked` / `timeout` / `empty`，前端分来源显示，不影响其他来源与其余功能。
+- 实测记录见 `docs/search-sources.md`。没有可用来源前，「帮我找」只展示状态，不伪造结果。
+
 ## 验证
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖本机 HTTP 注册登录、并发推荐去重、未读状态持久化、多个来源的失败隔离、官方提醒去重、搜索和 48 小时到期。上线时用两台设备联调固定地址、登录和即时通知，再在实际网络中验证各数据源。
+测试覆盖本机 HTTP 注册登录、并发推荐去重、未读状态持久化、多个来源的失败隔离、官方提醒去重、迁移可重复执行、管理员停用/轮换/重置口令、撤销关联、榜外查询的分源失败与分享、48 小时追踪与停机恢复、模型额度降级。上线时用两台设备联调固定地址、登录和即时通知，再在实际网络中验证各数据源。

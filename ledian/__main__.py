@@ -1,11 +1,11 @@
 """Run the ledian API and its feed collector."""
 
 import argparse
-import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -15,7 +15,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from . import searches as search_runner
+from .model import Assister
+from .searchers import PROVIDERS
 from .sources import WEIBO_SNAPSHOT, Source, canonical_url, collect, default_sources, timestamp
+from .tracking import Tracker
 from .store import DAY, SESSION_SECONDS, Rejected, Store
 from .topics import normalized
 
@@ -74,9 +78,11 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 48
 
-    def __init__(self, address, store, invite, secure_cookie=False):
+    def __init__(self, address, store, invite, secure_cookie=False, assister=None, search_limit=3):
         super().__init__(address, Handler)
         self.store, self.invite, self.secure_cookie = store, invite, secure_cookie
+        self.assister = assister or Assister(store)
+        self.search_limit = search_limit
         self.changed = threading.Condition()
         self.stop = threading.Event()
         self.wait_slots = threading.BoundedSemaphore(16)
@@ -254,18 +260,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.static(path), 200, None
         if method == "GET" and path in {"/", "/api/health"}:
             return {"ok": True, "service": "ledian"}, 200, None
+        if method == "POST" and path == "/api/reset-password":
+            data = self.body()
+            store.allow_auth(f"reset:{self.client_address[0]}", now, 12)
+            return store.reset_password(data.get("username"), data.get("token"),
+                                        data.get("password"), now), 200, None
         if method == "POST" and path in {"/api/register", "/api/login"}:
             data = self.body()
             address = self.client_address[0]
             username, password = data.get("username"), data.get("password")
             if path == "/api/register":
                 store.allow_auth(f"register:{address}", now, 12)
-                invite = data.get("invite")
-                if not isinstance(invite, str) or not hmac.compare_digest(
-                    invite.encode("utf-8"), self.server.invite,
-                ):
+                if not store.invite_matches(data.get("invite"), self.server.invite):
                     raise Rejected(403, "团队邀请码错误")
-                return store.register(username, password), 201, None
+                return store.register(username, password, now), 201, None
             store.allow_auth(f"login:{address}", now, 40)
             account_key = None
             if isinstance(username, str):
@@ -296,22 +304,56 @@ class Handler(BaseHTTPRequestHandler):
                 return store.set_watch(self.body()), 200, None
         if path == "/api/events" and method == "GET":
             return self.list_events(params, member_id, now), 200, None
-        event_match = re.fullmatch(r"/api/events/([1-9][0-9]{0,17})(?:/(push|merge))?", path)
+        event_match = re.fullmatch(r"/api/events/([1-9][0-9]{0,17})(?:/(push|merge|unmerge|share))?", path)
         if event_match:
             event_id, action = int(event_match[1]), event_match[2]
             if method == "GET" and action is None:
                 return store.event(event_id, member_id, now), 200, None
-            if method == "POST" and action in {"push", "merge"}:
+            if method == "POST" and action == "share":
+                self.body()
+                return store.create_share(member_id, now, event_id=event_id), 200, None
+            if method == "POST" and action in {"push", "merge", "unmerge"}:
                 body = self.body()
                 if action == "push":
                     card = store.push(event_id, member_id, now)
-                else:
+                elif action == "merge":
                     other_id = body.get("event_id")
                     if type(other_id) is not int or not 0 < other_id < 10**18:
                         raise Rejected(400, "event_id 必须为有效热点编号")
                     card = store.merge(event_id, other_id, member_id, now)
+                else:
+                    merge_id = body.get("merge_id")
+                    if type(merge_id) is not int or merge_id <= 0:
+                        raise Rejected(400, "merge_id 必须为有效关联编号")
+                    card = store.unmerge(event_id, merge_id, member_id, now)
                 self.server.wake()
                 return card, 200, None
+        if method == "POST" and path == "/api/searches":
+            return self.start_search(member_id, now), 201, None
+        search_match = re.fullmatch(r"/api/searches/([0-9a-f]{32})(/share)?", path)
+        if search_match:
+            search_id = search_match[1]
+            if method == "GET" and not search_match[2]:
+                payload = store.search(search_id, now)
+                if payload["member_id"] != member_id:
+                    raise Rejected(403, "只能查看自己发起的查询")
+                payload.pop("member_id")
+                return payload, 200, None
+            if method == "POST" and search_match[2]:
+                self.body()
+                payload = store.search(search_id, now)
+                if payload["member_id"] != member_id:
+                    raise Rejected(403, "只能分享自己发起的查询")
+                return store.create_share(member_id, now, search_id=search_id), 200, None
+        share_match = re.fullmatch(r"/api/shares/([\w-]{16,64})", path)
+        if share_match and method == "GET":
+            return store.share(share_match[1], now), 200, None
+        if path.startswith("/api/admin/"):
+            if member["role"] != "admin":
+                raise Rejected(403, "需要管理员权限")
+            admin = self.admin_route(method, path, params, member, now)
+            if admin is not None:
+                return admin, 200, None
         if method == "GET" and path == "/api/notifications":
             return self.notifications(params, token, member_id), 200, None
         notice_match = re.fullmatch(r"/api/notifications/([1-9][0-9]{0,17})/read", path)
@@ -320,6 +362,51 @@ class Handler(BaseHTTPRequestHandler):
             store.mark_read(member_id, int(notice_match[1]), now)
             return {"ok": True}, 200, None
         raise Rejected(404, "找不到此接口")
+
+    def start_search(self, member_id, now):
+        data = self.body()
+        query = data.get("q")
+        if not isinstance(query, str) or not 2 <= len(query.strip()) <= 80:
+            raise Rejected(400, "查询词需为 2–80 个字符")
+        query = query.strip()
+        if self.server.store.recent_searches(member_id, now - 60) >= 6:
+            raise Rejected(429, "查询过于频繁，请稍后再试")
+        known = {row["id"] for row in self.server.store.source_status()}
+        source_ids = [source for source in PROVIDERS if source in known]
+        store = self.server.store
+        search_id = store.create_search(member_id, query, source_ids, now)
+        threading.Thread(
+            target=search_runner.run, args=(store, search_id, query, source_ids),
+            kwargs={"providers": [PROVIDERS[source_id] for source_id in source_ids]}, daemon=True,
+        ).start()
+        return {"id": search_id, "status": "running", "sources": source_ids}
+
+    def admin_route(self, method, path, params, member, now):
+        store = self.server.store
+        if method == "GET" and path == "/api/admin/users":
+            return {"items": store.members()}
+        if method == "GET" and path == "/api/admin/audit":
+            return {"items": store.audit_log(integer(params, "limit", 50, 200))}
+        if method == "GET" and path == "/api/admin/tracking":
+            return {"items": store.tracking_state()}
+        if path == "/api/admin/model":
+            return self.server.assister.status()
+        if method == "POST" and path == "/api/admin/model/retry":
+            self.body()
+            return self.server.assister.resume()
+        if method == "POST" and path == "/api/admin/invite":
+            self.body()
+            code = secrets.token_urlsafe(9)
+            store.set_invite(code, member["id"], now)
+            return {"invite": code}
+        member_match = re.fullmatch(r"/api/admin/users/([0-9a-f]{32})/(disable|enable|reset-token)", path)
+        if member_match and method == "POST":
+            self.body()
+            target_id, action = member_match[1], member_match[2]
+            if action == "reset-token":
+                return store.issue_reset(target_id, member["id"], now)
+            return store.set_member_active(target_id, action == "enable", member["id"], now)
+        return None
 
     def list_events(self, params, member_id, now):
         scope = option(params, "scope", {"recent", "qualified", "saved"}, "recent")
@@ -371,6 +458,9 @@ def main():
     parser.add_argument("--weibo-snapshot", default=os.getenv("LEDIAN_WEIBO_SNAPSHOT", WEIBO_SNAPSHOT))
     parser.add_argument("--sources-file", default=os.getenv("LEDIAN_SOURCES_FILE"))
     parser.add_argument("--secure-cookie", action="store_true")
+    parser.add_argument("--promote", metavar="USERNAME", default=os.getenv("LEDIAN_ADMIN_USERNAME"),
+                        help="把已有成员提升为管理员")
+    parser.add_argument("--migrate", action="store_true", help="只执行数据库迁移后退出")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--collect-once", action="store_true")
     mode.add_argument("--no-collect", action="store_true")
@@ -385,14 +475,24 @@ def main():
         parser.error(str(exc))
     store = Store(args.db)
     store.configure_sources(sources)
+    if args.migrate:
+        print(json.dumps({"schema_version": store.schema_version(), "path": args.db}))
+        return 0
+    if args.promote:
+        print(json.dumps(store.promote(args.promote, int(time.time())), ensure_ascii=False))
     if args.collect_once:
         results = collect(store, sources)
         print(json.dumps(results, ensure_ascii=False, indent=2))
         return int(any("error" in result for result in results.values()))
-    with Server((args.host, args.port), store, invite.encode("utf-8"), args.secure_cookie) as server:
+    assister = Assister(store, os.getenv("LEDIAN_MODEL_URL", ""), os.getenv("LEDIAN_MODEL", ""),
+                        os.getenv("LEDIAN_MODEL_KEY", ""))
+    store.resume_trackings(int(time.time()))
+    store.expire_searches(int(time.time()))
+    with Server((args.host, args.port), store, invite.encode("utf-8"), args.secure_cookie,
+                assister=assister) as server:
         if not args.no_collect:
-            worker = threading.Thread(target=server.collect_loop, args=(sources,), daemon=True)
-            worker.start()
+            threading.Thread(target=server.collect_loop, args=(sources,), daemon=True).start()
+            threading.Thread(target=Tracker(store).loop, args=(server.stop,), daemon=True).start()
         LOG.info("ledian API: http://%s:%s", *server.server_address[:2])
         try:
             server.serve_forever()

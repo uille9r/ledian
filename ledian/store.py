@@ -6,11 +6,14 @@ import json
 import re
 import secrets
 import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import migrations
+from .sources import Entry
 from .topics import DEFAULT_WATCH, RUMOR, classify, event_key, major_change, normalized, same_event
 
 
@@ -18,61 +21,16 @@ DAY = 86_400
 TRACK_SECONDS = 2 * DAY
 SESSION_SECONDS = 7 * DAY
 AUTH_WINDOW = 15 * 60
+RESET_SECONDS = 30 * 60
+SEARCH_TTL = 120
 PBKDF2_ROUNDS = 600_000
 USER_NAME = re.compile(r"[\w.-]{2,40}")
+QUALIFICATION_REASON = {
+    "official": "官方一手来源确认，变化影响明确",
+    "independent": "两个独立来源佐证同一变化",
+    "rising": "同平台连续上榜且名次明显上升",
+}
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS members (
-    id TEXT PRIMARY KEY, username TEXT NOT NULL, name_key TEXT UNIQUE NOT NULL,
-    salt BLOB NOT NULL, password_hash BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-    token_hash BLOB PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
-    expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS auth_limits (
-    key TEXT PRIMARY KEY, started_at INTEGER NOT NULL, failures INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sources (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, official INTEGER NOT NULL,
-    attempted_at INTEGER, succeeded_at INTEGER, error TEXT, run INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, first_seen INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL, products TEXT NOT NULL DEFAULT '[]', industry TEXT NOT NULL DEFAULT '[]',
-    qualified_at INTEGER, qualification TEXT, pushed_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS event_aliases (
-    old_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id)
-);
-CREATE TABLE IF NOT EXISTS entries (
-    id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id),
-    source_id TEXT NOT NULL REFERENCES sources(id), url TEXT NOT NULL, title TEXT NOT NULL,
-    title_key TEXT NOT NULL, description TEXT NOT NULL, origin TEXT NOT NULL, published INTEGER,
-    first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, rank INTEGER, run INTEGER NOT NULL,
-    rise INTEGER NOT NULL, UNIQUE(source_id, url)
-);
-CREATE TABLE IF NOT EXISTS pushes (
-    event_id INTEGER NOT NULL REFERENCES events(id), member_id TEXT NOT NULL REFERENCES members(id),
-    created_at INTEGER NOT NULL, PRIMARY KEY(event_id, member_id)
-);
-CREATE TABLE IF NOT EXISTS notices (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL REFERENCES events(id),
-    kind TEXT NOT NULL, title TEXT NOT NULL, impact TEXT NOT NULL, url TEXT NOT NULL,
-    created_at INTEGER NOT NULL, UNIQUE(event_id, kind)
-);
-CREATE TABLE IF NOT EXISTS inbox (
-    member_id TEXT NOT NULL REFERENCES members(id), notice_id INTEGER NOT NULL REFERENCES notices(id),
-    read_at INTEGER, PRIMARY KEY(member_id, notice_id)
-);
-CREATE INDEX IF NOT EXISTS entries_event ON entries(event_id, first_seen);
-CREATE INDEX IF NOT EXISTS entries_title ON entries(title_key);
-CREATE INDEX IF NOT EXISTS entries_url ON entries(url);
-CREATE INDEX IF NOT EXISTS events_recent ON events(last_seen);
-CREATE INDEX IF NOT EXISTS sessions_expiration ON sessions(expires_at);
-CREATE INDEX IF NOT EXISTS inbox_notice ON inbox(notice_id);
-"""
 
 
 class Rejected(ValueError):
@@ -99,8 +57,12 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             db.execute("PRAGMA journal_mode = WAL")
-            db.executescript(SCHEMA)
+            migrations.run(db)
             db.execute("INSERT OR IGNORE INTO settings VALUES ('watch', ?)", (json.dumps(DEFAULT_WATCH),))
+
+    def schema_version(self):
+        with self.db() as db:
+            return db.execute("PRAGMA user_version").fetchone()[0]
 
     @contextmanager
     def db(self, write=False):
@@ -120,7 +82,8 @@ class Store:
         finally:
             conn.close()
 
-    def register(self, username, password):
+    def register(self, username, password, now=None):
+        now = int(time.time()) if now is None else now
         if not isinstance(username, str) or not USER_NAME.fullmatch(normalized(username.strip())):
             raise Rejected(400, "账号需为 2–40 个字母、数字、下划线、点或连字符")
         if not isinstance(password, str) or not 8 <= len(password) <= 128:
@@ -130,13 +93,18 @@ class Store:
         digest = password_hash(password, salt)
         try:
             with self.db(write=True) as db:
+                first_member = db.execute("SELECT COUNT(*) FROM members").fetchone()[0] == 0
                 db.execute(
-                    "INSERT INTO members VALUES (?, ?, ?, ?, ?)",
-                    (member_id, username, normalized(username), salt, digest),
+                    "INSERT INTO members(id, username, name_key, salt, password_hash, role, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (member_id, username, normalized(username), salt, digest,
+                     "admin" if first_member else "member", now),
                 )
+                if first_member:
+                    self._audit(db, member_id, "member.bootstrap_admin", member_id, "首位成员成为管理员", now)
         except sqlite3.IntegrityError as exc:
             raise Rejected(409, "账号已存在") from exc
-        return {"id": member_id, "username": username}
+        return {"id": member_id, "username": username, "role": "admin" if first_member else "member"}
 
     def login(self, username, password, now):
         if not isinstance(username, str) or not isinstance(password, str) or len(password) > 128:
@@ -149,11 +117,13 @@ class Store:
         expected = member["password_hash"] if member else bytes(32)
         if not hmac.compare_digest(password_hash(password, salt), expected) or not member:
             raise Rejected(401, "账号或密码错误")
+        if not member["active"]:
+            raise Rejected(403, "账号已停用，请联系管理员")
         token = secrets.token_urlsafe(32)
         with self.db(write=True) as db:
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
             db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (token_hash(token), member["id"], now + SESSION_SECONDS))
-        return {"id": member["id"], "username": member["username"]}, token
+        return {"id": member["id"], "username": member["username"], "role": member["role"]}, token
 
     def allow_auth(self, key, now, limit):
         with self.db(write=True) as db:
@@ -173,14 +143,130 @@ class Store:
     def member_for(self, token, now):
         with self.db() as db:
             row = db.execute(
-                """SELECT members.id, members.username FROM sessions JOIN members ON members.id = member_id
-                   WHERE token_hash = ? AND expires_at > ?""", (token_hash(token), now),
+                """SELECT members.id, members.username, members.role FROM sessions
+                   JOIN members ON members.id = member_id
+                   WHERE token_hash = ? AND expires_at > ? AND members.active = 1""",
+                (token_hash(token), now),
             ).fetchone()
         return dict(row) if row else None
 
     def logout(self, token):
         with self.db(write=True) as db:
             db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(token),))
+
+    # --- T03 邀请码、成员状态与管理员能力 ---------------------------------
+
+    @staticmethod
+    def _audit(db, actor_id, action, target, detail, now):
+        db.execute(
+            "INSERT INTO audit(actor_id, action, target, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (actor_id, action, target, detail, now),
+        )
+
+    def audit_log(self, limit=50):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,),
+            )]
+
+    def set_invite(self, code, actor_id, now):
+        if not isinstance(code, str) or not 8 <= len(code) <= 128:
+            raise Rejected(400, "邀请码需为 8–128 个字符")
+        digest = hashlib.sha256(code.encode("utf-8")).digest()
+        with self.db(write=True) as db:
+            db.execute("INSERT INTO settings(key, value) VALUES ('invite', ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (digest.hex(),))
+            self._audit(db, actor_id, "invite.rotate", "team", "邀请码已轮换", now)
+        return {"rotated_at": now}
+
+    def invite_matches(self, code, fallback):
+        """Stored hash wins, so rotating the invite code survives a restart."""
+        if not isinstance(code, str):
+            return False
+        with self.db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = 'invite'").fetchone()
+        candidate = hashlib.sha256(code.encode("utf-8")).hexdigest().encode()
+        if row:
+            return hmac.compare_digest(candidate, row["value"].encode())
+        return hmac.compare_digest(code.encode("utf-8"), fallback)
+
+    def members(self):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id, username, role, active, disabled_at, created_at FROM members ORDER BY created_at, username",
+            )]
+
+    def _member(self, db, member_id):
+        row = db.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
+        if not row:
+            raise Rejected(404, "找不到成员")
+        return row
+
+    def set_member_active(self, member_id, active, actor_id, now):
+        with self.db(write=True) as db:
+            member = self._member(db, member_id)
+            if member["id"] == actor_id and not active:
+                raise Rejected(400, "不能停用自己的账号")
+            if member["role"] == "admin" and not active:
+                admins = db.execute(
+                    "SELECT COUNT(*) FROM members WHERE role = 'admin' AND active = 1",
+                ).fetchone()[0]
+                if admins <= 1:
+                    raise Rejected(400, "至少保留一名启用状态的管理员")
+            db.execute(
+                "UPDATE members SET active = ?, disabled_at = ? WHERE id = ?",
+                (1 if active else 0, None if active else now, member_id),
+            )
+            if not active:
+                db.execute("DELETE FROM sessions WHERE member_id = ?", (member_id,))
+            self._audit(db, actor_id, "member.enable" if active else "member.disable",
+                        member_id, member["username"], now)
+        return {"id": member_id, "active": bool(active)}
+
+    def issue_reset(self, member_id, actor_id, now):
+        token = secrets.token_urlsafe(16)
+        with self.db(write=True) as db:
+            member = self._member(db, member_id)
+            db.execute(
+                "UPDATE members SET reset_hash = ?, reset_expires = ? WHERE id = ?",
+                (token_hash(token), now + RESET_SECONDS, member_id),
+            )
+            self._audit(db, actor_id, "member.reset_token", member_id, "发放一次性重置口令", now)
+        return {"username": member["username"], "token": token, "expires_at": now + RESET_SECONDS}
+
+    def reset_password(self, username, token, password, now):
+        if not isinstance(password, str) or not 8 <= len(password) <= 128:
+            raise Rejected(400, "密码需为 8–128 个字符")
+        if not isinstance(username, str) or not isinstance(token, str):
+            raise Rejected(400, "账号或口令无效")
+        with self.db(write=True) as db:
+            member = db.execute(
+                "SELECT * FROM members WHERE name_key = ?", (normalized(username.strip()),),
+            ).fetchone()
+            if not member or not member["reset_hash"] or not member["reset_expires"] \
+                    or member["reset_expires"] < now:
+                raise Rejected(400, "重置口令无效或已过期")
+            if not hmac.compare_digest(token_hash(token), member["reset_hash"]):
+                raise Rejected(400, "重置口令无效或已过期")
+            salt = secrets.token_bytes(16)
+            db.execute(
+                "UPDATE members SET salt = ?, password_hash = ?, reset_hash = NULL, reset_expires = NULL "
+                "WHERE id = ?", (salt, password_hash(password, salt), member["id"]),
+            )
+            db.execute("DELETE FROM sessions WHERE member_id = ?", (member["id"],))
+            self._audit(db, member["id"], "member.password_reset", member["id"], "成员自助重置密码", now)
+        return {"id": member["id"], "username": member["username"], "role": member["role"]}
+
+    def promote(self, username, now):
+        with self.db(write=True) as db:
+            member = db.execute(
+                "SELECT id FROM members WHERE name_key = ?", (normalized(username.strip()),),
+            ).fetchone()
+            if not member:
+                raise Rejected(404, "找不到成员")
+            db.execute("UPDATE members SET role = 'admin', active = 1 WHERE id = ?", (member["id"],))
+            self._audit(db, member["id"], "member.promote", member["id"], username, now)
+        return {"id": member["id"], "role": "admin"}
 
     def configure_sources(self, sources):
         with self.db(write=True) as db:
@@ -210,6 +296,19 @@ class Store:
     def watch(self):
         with self.db() as db:
             return self._watch(db)
+
+    def get_setting(self, key):
+        with self.db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_setting(self, key, value):
+        with self.db(write=True) as db:
+            if value is None:
+                db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            else:
+                db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
 
     def set_watch(self, watch):
         if not isinstance(watch, dict) or len(watch) > 50:
@@ -382,6 +481,18 @@ class Store:
             (member_id, event_id),
         ).fetchone()
         card["push_count"], card["pushed_by_me"] = pushes["total"], bool(pushes["mine"])
+        card["qualification_reason"] = QUALIFICATION_REASON.get(card["qualification"])
+        merged = []
+        for row in db.execute(
+            "SELECT id, source_id, created_at, snapshot FROM merges "
+            "WHERE target_id = ? AND undone_at IS NULL ORDER BY id", (event_id,),
+        ):
+            merged.append({
+                "merge_id": row["id"], "event_id": row["source_id"],
+                "title": json.loads(row["snapshot"])["event"]["title"],
+                "created_at": row["created_at"],
+            })
+        card["merged_from"] = merged
         return card
 
     def events(self, member_id, now, scope, category, terms, source, since, until, tracking, limit, offset):
@@ -416,6 +527,7 @@ class Store:
             args.extend([word, word])
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
         with self.db() as db:
+            total = db.execute(f"SELECT COUNT(*) FROM events e {where}", args).fetchone()[0]
             rows = db.execute(
                 f"""SELECT e.* FROM events e {where}
                     ORDER BY e.{time_field} DESC, e.id DESC LIMIT ? OFFSET ?""", (*args, limit + 1, offset),
@@ -423,6 +535,7 @@ class Store:
             return {
                 "items": [self._card(db, row, member_id, now) for row in rows[:limit]],
                 "next_offset": offset + limit if len(rows) > limit else None,
+                "total": total,
             }
 
     def event(self, event_id, member_id, now):
@@ -436,6 +549,11 @@ class Store:
             db.execute("INSERT OR IGNORE INTO pushes VALUES (?, ?, ?)", (event_id, member_id, now))
             if event["pushed_at"] is None:
                 db.execute("UPDATE events SET pushed_at = ? WHERE id = ?", (now, event_id))
+                db.execute(
+                    "INSERT OR REPLACE INTO trackings(event_id, started_at, deadline, last_run, status, runs) "
+                    "VALUES (?, ?, ?, NULL, 'active', 0)",
+                    (event_id, now, now + TRACK_SECONDS),
+                )
                 entry = db.execute(
                     "SELECT url FROM entries WHERE event_id = ? ORDER BY first_seen, id LIMIT 1", (event_id,),
                 ).fetchone()
@@ -450,6 +568,20 @@ class Store:
             target_id, other_id = target["id"], other["id"]
             if target_id == other_id:
                 return self._card(db, target, member_id, now)
+            snapshot = {
+                "event": dict(other),
+                "entry_ids": [row["id"] for row in db.execute(
+                    "SELECT id FROM entries WHERE event_id = ?", (other_id,))],
+                "pushes": [dict(row) for row in db.execute(
+                    "SELECT member_id, created_at FROM pushes WHERE event_id = ?", (other_id,))],
+                "aliases": [row["old_id"] for row in db.execute(
+                    "SELECT old_id FROM event_aliases WHERE event_id = ?", (other_id,))],
+                "merged_by": member_id,
+            }
+            db.execute(
+                "INSERT INTO merges(target_id, source_id, member_id, created_at, snapshot) VALUES (?, ?, ?, ?, ?)",
+                (target_id, other_id, member_id, now, json.dumps(snapshot, ensure_ascii=False)),
+            )
             db.execute("UPDATE entries SET event_id = ? WHERE event_id = ?", (target_id, other_id))
             db.execute(
                 """INSERT INTO pushes SELECT ?, member_id, created_at FROM pushes WHERE event_id = ?
@@ -483,9 +615,63 @@ class Store:
                 (min(target["first_seen"], other["first_seen"]), max(target["last_seen"], other["last_seen"]),
                  first(target["pushed_at"], other["pushed_at"]), first_qualified, reason, target_id),
             )
+            db.execute("DELETE FROM trackings WHERE event_id = ?", (other_id,))
             db.execute("DELETE FROM events WHERE id = ?", (other_id,))
             self._categorize(db, target_id, self._watch(db))
             return self._card(db, self._event(db, target_id), member_id, now)
+
+    def unmerge(self, target_id, merge_id, member_id, now):
+        """T05 撤销关联：被并入的条目重新独立成卡，原文一条不丢。"""
+        with self.db(write=True) as db:
+            target = self._event(db, target_id)
+            row = db.execute(
+                "SELECT * FROM merges WHERE id = ? AND target_id = ? AND undone_at IS NULL",
+                (merge_id, target["id"]),
+            ).fetchone()
+            if not row:
+                raise Rejected(404, "找不到可撤销的关联")
+            snapshot = json.loads(row["snapshot"])
+            event, source_id = snapshot["event"], row["source_id"]
+            if db.execute("SELECT 1 FROM events WHERE id = ?", (source_id,)).fetchone():
+                raise Rejected(409, "原条目已存在，无法撤销")
+            db.execute(
+                """INSERT INTO events(id, title, first_seen, last_seen, products, industry,
+                       qualified_at, qualification, pushed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (source_id, event["title"], event["first_seen"], event["last_seen"],
+                 event["products"], event["industry"], event["qualified_at"],
+                 event["qualification"], event["pushed_at"]),
+            )
+            moved = 0
+            for entry_id in snapshot["entry_ids"]:
+                moved += db.execute(
+                    "UPDATE entries SET event_id = ? WHERE id = ? AND event_id = ?",
+                    (source_id, entry_id, target["id"]),
+                ).rowcount
+            for push in snapshot["pushes"]:
+                db.execute(
+                    "INSERT OR IGNORE INTO pushes(event_id, member_id, created_at) VALUES (?, ?, ?)",
+                    (source_id, push["member_id"], push["created_at"]),
+                )
+            for old_id in snapshot["aliases"]:
+                db.execute("UPDATE event_aliases SET event_id = ? WHERE old_id = ?", (source_id, old_id))
+            db.execute("DELETE FROM event_aliases WHERE old_id = ?", (source_id,))
+            db.execute("UPDATE merges SET undone_at = ? WHERE id = ?", (now, merge_id))
+            if event["pushed_at"] is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO trackings(event_id, started_at, deadline, last_run, status, runs) "
+                    "VALUES (?, ?, ?, NULL, ?, 0)",
+                    (source_id, event["pushed_at"], event["pushed_at"] + TRACK_SECONDS,
+                     "active" if now < event["pushed_at"] + TRACK_SECONDS else "ended"),
+                )
+            self._categorize(db, target["id"], self._watch(db))
+            self._categorize(db, source_id, self._watch(db))
+            self._audit(db, member_id, "event.unmerge", str(target["id"]),
+                        f"撤销关联 #{merge_id}，拆分出事件 {source_id}，搬回 {moved} 条原文", now)
+            empty = not any(db.execute(f"SELECT 1 FROM {table} WHERE event_id = ?", (target["id"],)).fetchone()
+                            for table in ("entries", "pushes", "notices"))
+            if empty:
+                db.execute("DELETE FROM events WHERE id = ?", (target["id"],))
+            return {"event_id": source_id, "target_id": target["id"], "moved": moved}
 
     def inbox(self, member_id, after=0, unread=False):
         with self.db() as db:
@@ -507,3 +693,195 @@ class Store:
             ).rowcount
             if not count:
                 raise Rejected(404, "找不到通知")
+
+    # --- T07 「帮我找」临时查询与分享 -------------------------------------
+
+    def create_search(self, member_id, query, source_ids, now):
+        search_id = uuid.uuid4().hex
+        with self.db(write=True) as db:
+            db.execute(
+                "INSERT INTO searches(id, member_id, query, created_at, status) VALUES (?, ?, ?, ?, 'running')",
+                (search_id, member_id, query, now),
+            )
+            for source_id in source_ids:
+                db.execute(
+                    "INSERT OR IGNORE INTO search_sources(search_id, source_id, status) VALUES (?, ?, 'pending')",
+                    (search_id, source_id),
+                )
+        return search_id
+
+    def search_source_done(self, search_id, source_id, status, error, items, now):
+        """Store one platform's outcome and attach clearly matching items to cards."""
+        with self.db(write=True) as db:
+            db.execute(
+                "UPDATE search_sources SET status = ?, error = ?, count = ?, fetched_at = ? "
+                "WHERE search_id = ? AND source_id = ?",
+                (status, error[:220], len(items), now, search_id, source_id),
+            )
+            for item in items:
+                entry = Entry(item["title"], item["url"], item.get("description", ""),
+                              item.get("published"), item.get("rank"), item.get("origin"))
+                event_id = self._matching_event(db, entry, now)
+                if event_id is not None:
+                    self._attach(db, event_id, source_id, entry, now)
+                db.execute(
+                    """INSERT INTO search_items(search_id, source_id, title, url, description, rank,
+                           published, origin, event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(search_id, url) DO UPDATE SET event_id = COALESCE(excluded.event_id, event_id)""",
+                    (search_id, source_id, entry.title, entry.url, entry.description, entry.rank,
+                     entry.published, urlsplit(entry.origin or entry.url).hostname or "", event_id),
+                )
+            pending = db.execute(
+                "SELECT COUNT(*) FROM search_sources WHERE search_id = ? AND status = 'pending'", (search_id,),
+            ).fetchone()[0]
+            if not pending:
+                db.execute("UPDATE searches SET finished_at = ?, status = ? WHERE id = ?",
+                           (now, "done", search_id))
+
+    def _attach(self, db, event_id, source_id, entry, now):
+        """Add one found report to an existing card without touching 采集状态."""
+        origin = urlsplit(entry.origin or entry.url).hostname or entry.url
+        db.execute(
+            """INSERT INTO entries(event_id, source_id, url, title, title_key, description, origin,
+                   published, first_seen, last_seen, rank, run, rise)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, -1, 0)
+               ON CONFLICT(source_id, url) DO UPDATE SET last_seen = excluded.last_seen""",
+            (event_id, source_id, entry.url, entry.title, event_key(entry.title), entry.description,
+             origin.lower().removeprefix("www."), entry.published, now, now, entry.rank),
+        )
+        db.execute("UPDATE events SET last_seen = ? WHERE id = ?", (now, event_id))
+        self._categorize(db, event_id, self._watch(db))
+        return event_id
+
+    def tracking_hits(self, event_id, source_id, items, now):
+        """T09: only reports of the same event join the card; others stay separate."""
+        with self.db() as db:
+            title = db.execute("SELECT title FROM events WHERE id = ?", (event_id,)).fetchone()
+        if not title:
+            return 0
+        attached = 0
+        with self.db(write=True) as db:
+            for item in items:
+                if not same_event(item["title"], title["title"]):
+                    continue
+                self._attach(db, event_id, source_id, Entry(
+                    item["title"], item["url"], item.get("description", ""),
+                    item.get("published"), item.get("rank"), item.get("origin"),
+                ), now)
+                attached += 1
+        return attached
+
+    def recent_searches(self, member_id, since):
+        with self.db() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM searches WHERE member_id = ? AND created_at >= ?",
+                (member_id, since),
+            ).fetchone()[0]
+
+    def expire_searches(self, now):
+        with self.db(write=True) as db:
+            db.execute(
+                "UPDATE searches SET status = 'timeout', finished_at = ? "
+                "WHERE status = 'running' AND created_at < ?", (now, now - SEARCH_TTL),
+            )
+
+    def search(self, search_id, now):
+        with self.db() as db:
+            row = db.execute(
+                "SELECT s.*, m.username FROM searches s JOIN members m ON m.id = s.member_id WHERE s.id = ?",
+                (search_id,),
+            ).fetchone()
+            if not row:
+                raise Rejected(404, "找不到这次查询")
+            sources = [dict(source) for source in db.execute(
+                """SELECT ss.source_id, COALESCE(s.name, ss.source_id) AS name, ss.status, ss.error,
+                       ss.count, ss.fetched_at FROM search_sources ss
+                   LEFT JOIN sources s ON s.id = ss.source_id
+                   WHERE ss.search_id = ? ORDER BY ss.rowid""", (search_id,),
+            )]
+            items = [dict(item) for item in db.execute(
+                """SELECT i.title, i.url, i.description, i.rank, i.published, i.event_id,
+                       i.source_id, COALESCE(s.name, i.source_id) AS source_name
+                   FROM search_items i LEFT JOIN sources s ON s.id = i.source_id
+                   WHERE i.search_id = ? ORDER BY i.id""", (search_id,),
+            )]
+            status = row["status"]
+            if status == "running" and row["created_at"] < now - SEARCH_TTL:
+                status = "timeout"
+        return {
+            "id": row["id"], "query": row["query"], "status": status, "member": row["username"],
+            "member_id": row["member_id"],
+            "created_at": row["created_at"], "finished_at": row["finished_at"],
+            "sources": sources, "items": items,
+        }
+
+    def create_share(self, member_id, now, search_id=None, event_id=None):
+        token = secrets.token_urlsafe(12)
+        with self.db(write=True) as db:
+            if search_id is not None:
+                row = db.execute("SELECT member_id FROM searches WHERE id = ?", (search_id,)).fetchone()
+                if not row:
+                    raise Rejected(404, "找不到这次查询")
+                if row["member_id"] != member_id:
+                    raise Rejected(403, "只能分享自己发起的查询")
+            if event_id is not None:
+                self._event(db, event_id)
+            db.execute(
+                "INSERT INTO shares(token, member_id, search_id, event_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (token, member_id, search_id, event_id, now),
+            )
+        return {"token": token, "path": f"/s/{token}"}
+
+    def share(self, token, now):
+        with self.db() as db:
+            row = db.execute(
+                """SELECT s.*, m.username FROM shares s JOIN members m ON m.id = s.member_id
+                   WHERE s.token = ?""", (token,),
+            ).fetchone()
+        if not row:
+            raise Rejected(404, "分享链接不存在或已失效")
+        if row["search_id"]:
+            return {"kind": "search", "shared_by": row["username"],
+                    "search": self.search(row["search_id"], now)}
+        with self.db() as db:
+            event = self._card(db, self._event(db, row["event_id"]), row["member_id"], now)
+        return {"kind": "event", "shared_by": row["username"], "event": event}
+
+    # --- T09 48 小时主动追踪 ---------------------------------------------
+
+    def start_tracking(self, event_id, now):
+        with self.db(write=True) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO trackings(event_id, started_at, deadline, last_run, status, runs) "
+                "VALUES (?, ?, ?, NULL, 'active', 0)", (event_id, now, now + TRACK_SECONDS),
+            )
+
+    def resume_trackings(self, now):
+        with self.db(write=True) as db:
+            ended = db.execute(
+                "UPDATE trackings SET status = 'ended' WHERE status = 'active' AND deadline <= ?", (now,),
+            ).rowcount
+            active = db.execute("SELECT COUNT(*) FROM trackings WHERE status = 'active'").fetchone()[0]
+        return {"ended": ended, "active": active}
+
+    def due_trackings(self, now, interval=900):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT t.event_id, t.deadline, e.title FROM trackings t JOIN events e ON e.id = t.event_id
+                   WHERE t.status = 'active' AND t.deadline > ?
+                     AND (t.last_run IS NULL OR t.last_run <= ?)
+                   ORDER BY t.deadline LIMIT 20""", (now, now - interval),
+            )]
+
+    def mark_tracking_run(self, event_id, now, status="active"):
+        with self.db(write=True) as db:
+            return db.execute(
+                "UPDATE trackings SET last_run = ?, runs = runs + 1, status = ? WHERE event_id = ?",
+                (now, status, event_id),
+            ).rowcount
+
+    def tracking_state(self):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT event_id, started_at, deadline, last_run, status, runs FROM trackings ORDER BY deadline",
+            )]
