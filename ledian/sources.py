@@ -56,6 +56,17 @@ class Entry:
     origin: str | None = None
 
 
+@dataclass(frozen=True)
+class SourceResult:
+    platform: str
+    title: str
+    url: str
+    captured_at: int
+    rank: int | None = None
+    summary: str = ""
+    status: str = "success"
+
+
 def default_sources(hot_api, weibo_snapshot=WEIBO_SNAPSHOT):
     return [
         Source(key, name, f"{hot_api.rstrip('/')}/{key}", "dailyhot",
@@ -206,3 +217,23 @@ def collect(store, sources, reader=fetch, changed=None):
                 store.source_failed(source, now, error)
                 results[source.id] = {"error": error}
     return results
+
+
+# Compatibility adapters used by the lightweight legacy app and local fixtures.
+class StaticAdapter:
+    platform = ""
+
+    def __init__(self, platform, results=None):
+        self.platform = platform
+        self.results = list(results or [])
+
+    def trending(self):
+        return list(self.results)
+
+    def search(self, query):
+        needle = query.casefold()
+        return [item for item in self.results if needle in item.title.casefold()]
+
+
+def default_registry():
+    return {name: StaticAdapter(name) for name in ("微博", "知乎", "抖音", "今日头条", "新闻")}
